@@ -1,0 +1,4 @@
+# 示例格式：低光图像路径 正常光图像路径
+# 请替换为实际图像路径
+path/to/low_light_image1.jpg path/to/normal_light_image1.jpg
+path/to/low_light_image2.jpg path/to/normal_light_image2.jpg
