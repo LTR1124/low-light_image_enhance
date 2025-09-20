@@ -3,6 +3,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional
 
+# 导入我们自定义的模块
+from models.lane_modules import LaneAttentionModule, MultiScaleDetailRestoration
+
 # This script is from the following repositories
 # https://github.com/ermongroup/ddim
 # https://github.com/bahjat-kawar/ddrm
@@ -116,6 +119,9 @@ class ResnetBlock(nn.Module):
                                                     kernel_size=1,
                                                     stride=1,
                                                     padding=0)
+        
+        # 添加Lane Attention Module
+        self.lane_attention = LaneAttentionModule(out_channels)
 
     def forward(self, x, temb):
         h = x
@@ -129,6 +135,9 @@ class ResnetBlock(nn.Module):
         h = nonlinearity(h)
         h = self.dropout(h)
         h = self.conv2(h)
+        
+        # 应用Lane Attention Module
+        h = self.lane_attention(h)
 
         if self.in_channels != self.out_channels:
             if self.use_conv_shortcut:
@@ -292,6 +301,9 @@ class DiffusionUNet(nn.Module):
                                         kernel_size=3,
                                         stride=1,
                                         padding=1)
+        
+        # 添加Multi-Scale Detail Restoration Module在输出前
+        self.detail_restoration = MultiScaleDetailRestoration(block_in)
 
     def forward(self, x, t):
         # assert x.shape[2] == x.shape[3] == self.resolution
@@ -332,5 +344,7 @@ class DiffusionUNet(nn.Module):
         # end
         h = self.norm_out(h)
         h = nonlinearity(h)
+        # 应用细节恢复模块
+        h = self.detail_restoration(h)
         h = self.conv_out(h)
         return h

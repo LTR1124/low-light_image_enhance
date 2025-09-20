@@ -6,6 +6,9 @@ import math
 import torch.nn.functional as F
 from einops import rearrange
 
+# 导入我们自定义的模块
+from models.lane_modules import IlluminationAwareRetinexEnhancement
+
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
@@ -315,24 +318,27 @@ class CTDN(nn.Module):
         super(CTDN, self).__init__()
 
         self.ReconNet = ReconNet(channels)
-        self.retinex = Retinex_decom(channels)
+        # 使用新的IlluminationAwareRetinexEnhancement模块替换原有的Retinex_decom
+        self.retinex = IlluminationAwareRetinexEnhancement(channels)
+        # 保存通道数以供后续使用
+        self.channels = channels
 
     def forward(self, images, pred_fea=None):
-
         output = {}
         # =================decomposition low=================
         if pred_fea is None:
             low_fea_down8, high_fea_down8 = self.ReconNet(images, pred_fea=None)
 
-            low_R, low_L = self.retinex(low_fea_down8)
-            high_R, high_L = self.retinex(high_fea_down8)
+            # 使用新的retinex模块处理特征
+            low_enhanced, low_R, low_L = self.retinex(low_fea_down8)
+            high_enhanced, high_R, high_L = self.retinex(high_fea_down8)
 
             output["low_R"] = low_R
             output["low_L"] = low_L
-            output["low_fea"] = low_fea_down8
+            output["low_fea"] = low_enhanced  # 使用增强后的特征
             output["high_R"] = high_R
             output["high_L"] = high_L
-            output["high_fea"] = high_fea_down8
+            output["high_fea"] = high_enhanced  # 使用增强后的特征
 
         else:
             pred_img = self.ReconNet(images[:, :3, ...], pred_fea=pred_fea)
