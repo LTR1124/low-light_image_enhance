@@ -335,10 +335,10 @@ class CTDN(nn.Module):
 
             output["low_R"] = low_R
             output["low_L"] = low_L
-            output["low_fea"] = low_enhanced  # 使用增强后的特征
+            output["low_fea"] = low_fea_down8  # 保持与原接口一致，仍然返回原始特征
             output["high_R"] = high_R
             output["high_L"] = high_L
-            output["high_fea"] = high_enhanced  # 使用增强后的特征
+            output["high_fea"] = high_fea_down8  # 保持与原接口一致，仍然返回原始特征
 
         else:
             pred_img = self.ReconNet(images[:, :3, ...], pred_fea=pred_fea)
