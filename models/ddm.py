@@ -10,113 +10,183 @@ from models.unet import DiffusionUNet
 from models.decom import CTDN
 
 
-class EMAHelper(object):
-    def __init__(self, mu=0.9999):
-        self.mu = mu
-        self.shadow = {}
+class GradientLoss(nn.Module):
+    """
+    梯度损失函数，用于保持图像边缘结构
+    """
+    def __init__(self):
+        super(GradientLoss, self).__init__()
+        self.l1_loss = nn.L1Loss()
 
-    def register(self, module):
-        if isinstance(module, nn.DataParallel):
-            module = module.module
-        for name, param in module.named_parameters():
-            if param.requires_grad:
-                self.shadow[name] = param.data.clone()
-
-    def update(self, module):
-        if isinstance(module, nn.DataParallel):
-            module = module.module
-        for name, param in module.named_parameters():
-            if param.requires_grad:
-                self.shadow[name].data = (1. - self.mu) * param.data + self.mu * self.shadow[name].data
-
-    def ema(self, module):
-        if isinstance(module, nn.DataParallel):
-            module = module.module
-        for name, param in module.named_parameters():
-            if param.requires_grad:
-                param.data.copy_(self.shadow[name].data)
-
-    def ema_copy(self, module):
-        if isinstance(module, nn.DataParallel):
-            inner_module = module.module
-            module_copy = type(inner_module)(inner_module.config).to(inner_module.config.device)
-            module_copy.load_state_dict(inner_module.state_dict())
-            module_copy = nn.DataParallel(module_copy)
-        else:
-            module_copy = type(module)(module.config).to(module.config.device)
-            module_copy.load_state_dict(module.state_dict())
-        self.ema(module_copy)
-        return module_copy
-
-    def state_dict(self):
-        return self.shadow
-
-    def load_state_dict(self, state_dict):
-        self.shadow = state_dict
+    def forward(self, pred, target):
+        # 计算图像梯度
+        pred_grad_x = pred[:, :, :, :-1] - pred[:, :, :, 1:]
+        pred_grad_y = pred[:, :, :-1, :] - pred[:, :, 1:, :]
+        target_grad_x = target[:, :, :, :-1] - target[:, :, :, 1:]
+        target_grad_y = target[:, :, :-1, :] - target[:, :, 1:, :]
+        
+        # 计算梯度差异损失
+        loss_x = self.l1_loss(pred_grad_x, target_grad_x)
+        loss_y = self.l1_loss(pred_grad_y, target_grad_y)
+        
+        return loss_x + loss_y
 
 
-def get_beta_schedule(beta_schedule, *, beta_start, beta_end, num_diffusion_timesteps):
-    def sigmoid(x):
-        return 1 / (np.exp(-x) + 1)
+class ContrastLoss(nn.Module):
+    """
+    对比度损失函数，用于增强图像局部对比度
+    """
+    def __init__(self):
+        super(ContrastLoss, self).__init__()
 
-    if beta_schedule == "quad":
-        betas = (np.linspace(beta_start ** 0.5, beta_end ** 0.5, num_diffusion_timesteps, dtype=np.float64) ** 2)
-    elif beta_schedule == "linear":
-        betas = np.linspace(beta_start, beta_end, num_diffusion_timesteps, dtype=np.float64)
-    elif beta_schedule == "const":
-        betas = beta_end * np.ones(num_diffusion_timesteps, dtype=np.float64)
-    elif beta_schedule == "jsd":  # 1/T, 1/(T-1), 1/(T-2), ..., 1
-        betas = 1.0 / np.linspace(num_diffusion_timesteps, 1, num_diffusion_timesteps, dtype=np.float64)
-    elif beta_schedule == "sigmoid":
-        betas = np.linspace(-6, 6, num_diffusion_timesteps)
-        betas = sigmoid(betas) * (beta_end - beta_start) + beta_start
+    def forward(self, enhanced_img, illumination_map):
+        # 计算图像局部方差，鼓励增强局部对比度
+        # 使用光照图作为权重，重点关注暗区的对比度增强
+        weight = 1.0 / (illumination_map + 1e-6)
+        weight = weight / torch.mean(weight)
+        
+        # 计算图像局部均值和方差
+        kernel = torch.ones(1, 1, 7, 7, device=enhanced_img.device) / 49.0
+        if enhanced_img.shape[1] == 3:
+            kernel = kernel.repeat(3, 1, 1, 1)
+        
+        mean = F.conv2d(enhanced_img, kernel, padding=3, groups=enhanced_img.shape[1])
+        variance = F.conv2d((enhanced_img - mean) ** 2, kernel, padding=3, groups=enhanced_img.shape[1])
+        
+        # 加权方差损失（鼓励在暗区增强对比度）
+        weighted_variance = variance * weight
+        contrast_loss = -torch.mean(weighted_variance)  # 负号表示最大化方差
+        
+        return contrast_loss
+
+
+# 从utils.ema导入EMAHelper（如果存在）或者使用本地定义
+try:
+    from utils.ema import EMAHelper
+except ImportError:
+    class EMAHelper(object):
+        def __init__(self, mu=0.9999):
+            self.mu = mu
+            self.shadow = {}
+
+        def register(self, module):
+            if isinstance(module, nn.DataParallel):
+                module = module.module
+            for name, param in module.named_parameters():
+                if param.requires_grad:
+                    self.shadow[name] = param.data.clone()
+
+        def update(self, module):
+            if isinstance(module, nn.DataParallel):
+                module = module.module
+            for name, param in module.named_parameters():
+                if param.requires_grad:
+                    self.shadow[name].data = (1. - self.mu) * param.data + self.mu * self.shadow[name].data
+
+        def ema(self, module):
+            if isinstance(module, nn.DataParallel):
+                module = module.module
+            for name, param in module.named_parameters():
+                if param.requires_grad:
+                    param.data.copy_(self.shadow[name].data)
+
+        def ema_copy(self, module):
+            if isinstance(module, nn.DataParallel):
+                inner_module = module.module
+                module_copy = type(inner_module)(inner_module.config).to(inner_module.config.device)
+                module_copy.load_state_dict(inner_module.state_dict())
+                module_copy = nn.DataParallel(module_copy)
+            else:
+                module_copy = type(module)(module.config).to(module.config.device)
+                module_copy.load_state_dict(module.state_dict())
+            self.ema(module_copy)
+            return module_copy
+
+        def state_dict(self):
+            return self.shadow
+
+        def load_state_dict(self, state_dict):
+            self.shadow = state_dict
+
+
+def compute_alpha(beta, t):
+    beta = torch.cat([torch.zeros(1).to(beta.device), beta], dim=0)
+    a = (1 - beta).cumprod(dim=0).index_select(0, t + 1).view(-1, 1, 1, 1)
+    return a
+
+
+def format_time(seconds):
+    """格式化时间显示"""
+    if seconds < 0:
+        return "N/A"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    elif seconds < 3600:
+        minutes = seconds / 60
+        return f"{minutes:.1f}m"
     else:
-        raise NotImplementedError(beta_schedule)
-    assert betas.shape == (num_diffusion_timesteps,)
-    return betas
+        hours = seconds / 3600
+        return f"{hours:.1f}h"
+
+
+def print_progress_bar(epoch, step, total_steps, losses, data_time, epoch_eta, total_eta):
+    """打印带进度条的训练信息"""
+    # 计算进度
+    progress = step / total_steps
+    bar_length = 30
+    filled_length = int(bar_length * progress)
+    bar = '█' * filled_length + '-' * (bar_length - filled_length)
+    
+    # 格式化损失
+    loss_str = ' '.join([f"{name}:{value:.5f}" for name, value in losses.items()])
+    
+    # 格式化ETA
+    epoch_eta_str = format_time(epoch_eta)
+    total_eta_str = format_time(total_eta)
+    
+    # 打印信息
+    print(f"\rEpoch {epoch} [{bar}] {step}/{total_steps} "
+          f"{loss_str} "
+          f"time:{data_time:.3f}s "
+          f"epoch_eta:{epoch_eta_str} "
+          f"total_eta:{total_eta_str}", end='', flush=True)
 
 
 class Net(nn.Module):
     def __init__(self, args, config, load_pretrain=True):
         super(Net, self).__init__()
-
         self.args = args
         self.config = config
         self.device = config.device
 
-        self.Unet = DiffusionUNet(config)
-        if self.args.mode == 'training' and load_pretrain:
-            self.decom = self.load_stage1(CTDN(), 'ckpt/stage1')
-        else:
-            self.decom = CTDN()
-
-        betas = get_beta_schedule(
-            beta_schedule=config.diffusion.beta_schedule,
-            beta_start=config.diffusion.beta_start,
-            beta_end=config.diffusion.beta_end,
-            num_diffusion_timesteps=config.diffusion.num_diffusion_timesteps,
-        )
-
-        self.betas = torch.from_numpy(betas).float()
+        # 初始化扩散模型参数
+        self.betas = utils.make_beta_schedule(schedule=self.config.diffusion.beta_schedule,
+                                              n_timestep=self.config.diffusion.num_diffusion_timesteps,
+                                              start=self.config.diffusion.beta_start,
+                                              end=self.config.diffusion.beta_end)
         self.num_timesteps = self.betas.shape[0]
+        self.init_model(load_pretrain)
 
-    @staticmethod
-    def compute_alpha(beta, t):
-        beta = torch.cat([torch.zeros(1).to(beta.device), beta], dim=0)
-        a = (1 - beta).cumprod(dim=0).index_select(0, t + 1).view(-1, 1, 1, 1)
-        return a
+    def init_model(self, load_pretrain):
+        # 初始化分解网络
+        self.decom = CTDN(channels=self.config.model.ch)
 
-    @staticmethod
-    def load_stage1(model, model_dir):
+        # 初始化扩散UNet
+        self.Unet = DiffusionUNet(self.config)
+
+        # 加载预训练模型
+        if load_pretrain and not self.args.no_pretrain:
+            self.load_pretrain()
+
+    def load_pretrain(self):
+        # 加载分解网络预训练权重
         try:
-            checkpoint = utils.logging.load_checkpoint(os.path.join(model_dir, 'stage1_weight.pth.tar'), 'cuda')
-            model.load_state_dict(checkpoint['model'], strict=True)
-            print("=> loaded stage1 checkpoint")
+            self.decom = utils.load_stage1(self.decom, self.config.data.ckpt_dir.replace("stage2", "stage1"))
         except Exception as e:
             print("=> failed to load stage1 checkpoint: ", e)
-        return model
 
     def sample_training(self, x_cond, b, eta=0.):
+        # 采样过程
         skip = self.config.diffusion.num_diffusion_timesteps // self.config.diffusion.num_sampling_timesteps
         seq = range(0, self.config.diffusion.num_diffusion_timesteps, skip)
         n, c, h, w = x_cond.shape
@@ -126,8 +196,8 @@ class Net(nn.Module):
         for i, j in zip(reversed(seq), reversed(seq_next)):
             t = (torch.ones(n) * i).to(x.device)
             next_t = (torch.ones(n) * j).to(x.device)
-            at = self.compute_alpha(b, t.long())
-            at_next = self.compute_alpha(b, next_t.long())
+            at = compute_alpha(b, t.long())
+            at_next = compute_alpha(b, next_t.long())
             xt = xs[-1].to(x.device)
 
             et = self.Unet(torch.cat([x_cond, xt], dim=1), t)
@@ -146,11 +216,13 @@ class Net(nn.Module):
         b = self.betas.to(inputs.device)
 
         if self.training:
+            # 分解阶段
             output = self.decom(inputs, pred_fea=None)
             low_R, low_L, low_fea, high_L = output["low_R"], output["low_L"], \
                 output["low_fea"], output["high_L"]
             low_condition_norm = utils.data_transform(low_fea)
 
+            # 扩散训练准备
             t = torch.randint(low=0, high=self.num_timesteps, size=(low_condition_norm.shape[0] // 2 + 1,)).to(
                 self.device)
             t = torch.cat([t, self.num_timesteps - t - 1], dim=0)[:low_condition_norm.shape[0]].to(inputs.device)
@@ -163,6 +235,7 @@ class Net(nn.Module):
             x = high_input_norm * a.sqrt() + e * (1.0 - a).sqrt()
             noise_output = self.Unet(torch.cat([low_condition_norm, x], dim=1), t.float())
 
+            # 采样预测特征
             pred_fea = self.sample_training(low_condition_norm, b)
             pred_fea = utils.inverse_data_transform(pred_fea)
             reference_fea = low_R * torch.pow(low_L, 0.2)
@@ -173,7 +246,12 @@ class Net(nn.Module):
             data_dict["pred_fea"] = pred_fea
             data_dict["reference_fea"] = reference_fea
 
+            # 添加边缘特征用于边缘保持损失
+            data_dict["low_R"] = low_R
+            data_dict["low_L"] = low_L
+
         else:
+            # 推理阶段
             output = self.decom(inputs, pred_fea=None)
             low_fea = output["low_fea"]
             low_condition_norm = utils.data_transform(low_fea)
@@ -200,8 +278,14 @@ class DenoisingDiffusion(object):
         self.ema_helper = EMAHelper()
         self.ema_helper.register(self.model)
 
-        self.l2_loss = torch.nn.MSELoss()
-        self.l1_loss = torch.nn.L1Loss()
+        # 基础损失函数
+        self.l2_loss = nn.MSELoss()
+        self.l1_loss = nn.L1Loss()
+        
+        # 新增损失函数
+        self.gradient_loss = GradientLoss()
+        self.contrast_loss = ContrastLoss()
+        
         self.optimizer = utils.optimize.get_optimizer(self.config, self.model.parameters())
         self.start_epoch, self.step = 0, 0
 
@@ -239,10 +323,17 @@ class DenoisingDiffusion(object):
             else:
                 param.requires_grad = True
 
+        # 用于ETA计算的变量
+        start_time = time.time()
+        total_batches = len(train_loader)
+        total_epochs = self.config.training.n_epochs
+        
         for epoch in range(self.start_epoch, self.config.training.n_epochs):
-            print('epoch: ', epoch)
+            print(f'epoch: {epoch}')
             data_start = time.time()
             data_time = 0
+            epoch_start_time = time.time()
+            
             for i, (x, y) in enumerate(train_loader):
                 x = x.flatten(start_dim=0, end_dim=1) if x.ndim == 5 else x
                 self.model.train()
@@ -252,15 +343,41 @@ class DenoisingDiffusion(object):
 
                 output = self.model(x)
 
-                noise_loss, scc_loss = self.noise_estimation_loss(output)
-                loss = noise_loss + scc_loss
+                # 计算改进的损失函数
+                noise_loss, scc_loss, edge_loss, contrast_loss = self.improved_loss_function(output)
+                # 动态调整损失权重
+                loss_weights = self.compute_loss_weights(epoch, self.config.training.n_epochs)
+                loss = (loss_weights['noise'] * noise_loss + 
+                        loss_weights['scc'] * scc_loss + 
+                        loss_weights['edge'] * edge_loss + 
+                        loss_weights['contrast'] * contrast_loss)
 
                 data_time += time.time() - data_start
 
                 if self.step % 10 == 0:
-                    print("step:{}, noise_loss:{:.5f} scc_loss:{:.5f} time:{:.5f}".
-                          format(self.step, noise_loss.item(),
-                                 scc_loss.item(), data_time / (i + 1)))
+                    # 计算当前epoch的ETA
+                    elapsed_time = time.time() - epoch_start_time
+                    batches_processed = i + 1
+                    batches_remaining = total_batches - batches_processed
+                    epoch_eta = (elapsed_time / batches_processed) * batches_remaining if batches_processed > 0 else 0
+                    
+                    # 计算总训练ETA
+                    total_elapsed_time = time.time() - start_time
+                    epochs_processed = epoch - self.start_epoch + 1
+                    epochs_remaining = total_epochs - epoch - 1
+                    avg_time_per_epoch = total_elapsed_time / epochs_processed
+                    total_eta = avg_time_per_epoch * epochs_remaining
+                    
+                    # 构建损失字典
+                    losses = {
+                        'noise': noise_loss.item(),
+                        'scc': scc_loss.item(),
+                        'edge': edge_loss.item(),
+                        'contrast': contrast_loss.item()
+                    }
+                    
+                    # 打印带进度条的信息
+                    print_progress_bar(epoch, i+1, total_batches, losses, data_time / (i + 1), epoch_eta, total_eta)
 
                 self.optimizer.zero_grad()
                 loss.backward()
@@ -280,16 +397,46 @@ class DenoisingDiffusion(object):
                                                    'params': self.args,
                                                    'config': self.config},
                                                   filename=os.path.join(self.config.data.ckpt_dir, 'model_latest'))
+            
+            # 每个epoch结束后换行
+            if total_batches > 0:
+                print()  # 换行
 
-    def noise_estimation_loss(self, output):
+    def improved_loss_function(self, output):
+        """
+        改进的损失函数，包含多个损失项以提升夜间车道线增强效果
+        """
         pred_fea, reference_fea = output["pred_fea"], output["reference_fea"]
         noise_output, e = output["noise_output"], output["e"]
-        # ==================noise loss==================
+        low_R, low_L = output["low_R"], output["low_L"]
+        
+        # 原始损失项
         noise_loss = self.l2_loss(noise_output, e)
-        # ==================scc loss==================
         scc_loss = 0.001 * self.l1_loss(pred_fea, reference_fea)
+        
+        # 新增边缘保持损失
+        edge_loss = self.gradient_loss(pred_fea, reference_fea)
+        
+        # 新增对比度增强损失
+        contrast_loss = self.contrast_loss(pred_fea, low_L)
+        
+        return noise_loss, scc_loss, edge_loss, contrast_loss
 
-        return noise_loss, scc_loss
+    def compute_loss_weights(self, epoch, total_epochs):
+        """
+        动态计算损失权重
+        """
+        # 随着训练进行，逐渐增加SCC和边缘损失的权重
+        progress = epoch / total_epochs
+        
+        weights = {
+            'noise': 1.0,  # 噪声损失权重保持不变
+            'scc': 0.001 * (1 + progress),  # SCC损失权重逐渐增加
+            'edge': 0.1 * progress,  # 边缘损失权重逐渐增加
+            'contrast': 0.05 * progress  # 对比度损失权重逐渐增加
+        }
+        
+        return weights
 
     def sample_validation_patches(self, val_loader, step):
         image_folder = os.path.join(self.args.image_folder,
