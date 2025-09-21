@@ -878,8 +878,3 @@ D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\t
 D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\low\878.png D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\high\878.png
 D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\low\879.png D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\high\879.png
 D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\low\880.png D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\high\880.png
-D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\low\881.png D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\high\881.png
-D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\low\882.png D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\high\882.png
-D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\low\883.png D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\high\883.png
-D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\low\884.png D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\high\884.png
-D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\low\885.png D:/traeProjects/LightenDiffusion-main/data/Image_restoration/LSRW_dataset/lane\train\high\885.png
