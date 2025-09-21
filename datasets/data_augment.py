@@ -18,11 +18,19 @@ class PairRandomCrop(transforms.RandomCrop):
         # pad the height if needed
         if self.pad_if_needed and image.size[1] < self.size[0]:
             image = F.pad(image, (0, self.size[0] - image.size[1]), self.fill, self.padding_mode)
-            label = F.pad(label, (0, self.size[0] - image.size[1]), self.fill, self.padding_mode)
+            label = F.pad(label, (0, self.size[0] - label.size[1]), self.fill, self.padding_mode)
 
         i, j, h, w = self.get_params(image, self.size)
 
         return F.crop(image, i, j, h, w), F.crop(label, i, j, h, w)
+
+
+class PairResize(transforms.Resize):
+    """
+    Resize一对图像到指定尺寸
+    """
+    def __call__(self, image, label):
+        return F.resize(image, self.size, self.interpolation), F.resize(label, self.size, self.interpolation)
 
 
 class PairCompose(transforms.Compose):
