@@ -10,6 +10,27 @@ from models.unet import DiffusionUNet
 from models.decom import CTDN
 
 
+def get_beta_schedule(beta_schedule, *, num_diffusion_timesteps, beta_start, beta_end):
+    def sigmoid(x):
+        return 1 / (np.exp(-x) + 1)
+
+    if beta_schedule == "quad":
+        betas = (np.linspace(beta_start ** 0.5, beta_end ** 0.5, num_diffusion_timesteps, dtype=np.float64) ** 2)
+    elif beta_schedule == "linear":
+        betas = np.linspace(beta_start, beta_end, num_diffusion_timesteps, dtype=np.float64)
+    elif beta_schedule == "const":
+        betas = beta_end * np.ones(num_diffusion_timesteps, dtype=np.float64)
+    elif beta_schedule == "jsd":  # 1/T, 1/(T-1), 1/(T-2), ..., 1
+        betas = 1.0 / np.linspace(num_diffusion_timesteps, 1, num_diffusion_timesteps, dtype=np.float64)
+    elif beta_schedule == "sigmoid":
+        betas = np.linspace(-6, 6, num_diffusion_timesteps)
+        betas = sigmoid(betas) * (beta_end - beta_start) + beta_start
+    else:
+        raise NotImplementedError(beta_schedule)
+    assert betas.shape == (num_diffusion_timesteps,)
+    return betas
+
+
 class GradientLoss(nn.Module):
     """
     梯度损失函数，用于保持图像边缘结构
@@ -160,10 +181,11 @@ class Net(nn.Module):
         self.device = config.device
 
         # 初始化扩散模型参数
-        self.betas = utils.make_beta_schedule(schedule=self.config.diffusion.beta_schedule,
-                                              n_timestep=self.config.diffusion.num_diffusion_timesteps,
-                                              start=self.config.diffusion.beta_start,
-                                              end=self.config.diffusion.beta_end)
+        betas = get_beta_schedule(beta_schedule=self.config.diffusion.beta_schedule,
+                                 num_diffusion_timesteps=self.config.diffusion.num_diffusion_timesteps,
+                                 beta_start=self.config.diffusion.beta_start,
+                                 beta_end=self.config.diffusion.beta_end)
+        self.betas = torch.from_numpy(betas).float()
         self.num_timesteps = self.betas.shape[0]
         self.init_model(load_pretrain)
 
@@ -316,12 +338,33 @@ class DenoisingDiffusion(object):
             self.ema_helper = EMAHelper()
             self.ema_helper.register(self.model)
             self.optimizer = utils.optimize.get_optimizer(self.config, self.model.parameters())
+            
+            # 添加学习率调度器
+            self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                self.optimizer, 
+                T_max=self.config.training.n_epochs, 
+                eta_min=1e-6
+            )
 
+        # 混合训练策略：
+        # 1. 初始阶段：不冻结分解网络，让其与扩散模型一起训练
+        # 2. 中期阶段：冻结分解网络，只训练扩散模型
+        # 3. 后期阶段：解冻分解网络，进行联合微调
+        
+        freeze_decom_epoch = self.config.training.freeze_decom_epoch if hasattr(self.config.training, 'freeze_decom_epoch') else 30
+        unfreeze_decom_epoch = self.config.training.unfreeze_decom_epoch if hasattr(self.config.training, 'unfreeze_decom_epoch') else 70
+        
+        print(f"=> initial training with decom network (will freeze at epoch {freeze_decom_epoch}, unfreeze at epoch {unfreeze_decom_epoch})")
+            
         for name, param in self.model.named_parameters():
             if "decom" in name:
-                param.requires_grad = False
+                param.requires_grad = True  # 初始阶段不冻结
             else:
                 param.requires_grad = True
+
+        # 打印初始模型参数统计
+        print("Initial model parameter statistics:")
+        self._print_trainable_params()
 
         # 用于ETA计算的变量
         start_time = time.time()
@@ -330,6 +373,25 @@ class DenoisingDiffusion(object):
         
         for epoch in range(self.start_epoch, self.config.training.n_epochs):
             print(f'epoch: {epoch}')
+            
+            # 检查是否需要冻结分解网络
+            if epoch == freeze_decom_epoch:
+                print("=> freezing stage1 decom network for stable diffusion training")
+                for name, param in self.model.named_parameters():
+                    if "decom" in name:
+                        param.requires_grad = False
+                # 打印参数更新状态
+                self._print_trainable_params()
+            
+            # 检查是否需要解冻分解网络进行联合微调
+            if epoch == unfreeze_decom_epoch:
+                print("=> unfreezing stage1 decom network for joint fine-tuning")
+                for name, param in self.model.named_parameters():
+                    if "decom" in name:
+                        param.requires_grad = True
+                # 打印参数更新状态
+                self._print_trainable_params()
+
             data_start = time.time()
             data_time = 0
             epoch_start_time = time.time()
@@ -388,6 +450,8 @@ class DenoisingDiffusion(object):
                 if self.step % self.config.training.validation_freq == 0 and self.step != 0:
                     self.model.eval()
                     self.sample_validation_patches(val_loader, self.step)
+                    # 添加分解网络输出的保存
+                    self.sample_decom_output(train_loader, self.step, max_samples=50)
 
                     utils.logging.save_checkpoint({'step': self.step,
                                                    'epoch': epoch + 1,
@@ -398,9 +462,38 @@ class DenoisingDiffusion(object):
                                                    'config': self.config},
                                                   filename=os.path.join(self.config.data.ckpt_dir, 'model_latest'))
             
+            # 更新学习率
+            if hasattr(self, 'scheduler'):
+                self.scheduler.step()
+                print(f"Learning rate: {self.scheduler.get_last_lr()[0]:.6f}")
+            
             # 每个epoch结束后换行
             if total_batches > 0:
                 print()  # 换行
+
+    def _print_trainable_params(self):
+        """
+        打印模型中可训练参数的情况
+        """
+        total_params = 0
+        trainable_params = 0
+        decom_params = 0
+        unet_params = 0
+        
+        for name, param in self.model.named_parameters():
+            total_params += param.numel()
+            if param.requires_grad:
+                trainable_params += param.numel()
+                if "decom" in name:
+                    decom_params += param.numel()
+                elif "Unet" in name:
+                    unet_params += param.numel()
+        
+        print(f"  Total parameters: {total_params:,}")
+        print(f"  Trainable parameters: {trainable_params:,}")
+        print(f"  Decom network trainable parameters: {decom_params:,}")
+        print(f"  UNet trainable parameters: {unet_params:,}")
+        print(f"  Frozen parameters: {total_params - trainable_params:,}")
 
     def improved_loss_function(self, output):
         """
@@ -412,7 +505,7 @@ class DenoisingDiffusion(object):
         
         # 原始损失项
         noise_loss = self.l2_loss(noise_output, e)
-        scc_loss = 0.001 * self.l1_loss(pred_fea, reference_fea)
+        scc_loss = self.l1_loss(pred_fea, reference_fea)  # 移除了0.001的系数
         
         # 新增边缘保持损失
         edge_loss = self.gradient_loss(pred_fea, reference_fea)
@@ -453,3 +546,55 @@ class DenoisingDiffusion(object):
                 x = F.pad(x, (0, img_w_64 - img_w, 0, img_h_64 - img_h), 'reflect')
                 pred_x = self.model(x.to(self.device))["pred_x"][:, :, :img_h, :img_w]
                 utils.logging.save_image(pred_x, os.path.join(image_folder, str(step), '{}'.format(y[0])))
+
+    def sample_decom_output(self, data_loader, step, max_samples=5):
+        """
+        在训练过程中保存分解网络的输出（反射图和照明图）
+        """
+        decom_folder = os.path.join(self.args.image_folder, 
+                                   self.config.data.type + str(self.config.data.patch_size) + '_decom')
+        self.model.eval()
+
+        with torch.no_grad():
+            print('Saving decom outputs at step: {}'.format(step))
+            sample_count = 0
+            for i, (x, y) in enumerate(data_loader):
+                if sample_count >= max_samples:
+                    break
+                    
+                # 只处理一个批次中的部分样本
+                for j in range(min(x.shape[0], max_samples - sample_count)):
+                    if sample_count >= max_samples:
+                        break
+                        
+                    # 获取单个样本
+                    single_x = x[j:j+1]  # 保持批次维度
+                    sample_name = f"{y[j]}_step{step}_sample{sample_count}"
+                    
+                    b, _, img_h, img_w = single_x.shape
+                    img_h_64 = int(64 * np.ceil(img_h / 64.0))
+                    img_w_64 = int(64 * np.ceil(img_w / 64.0))
+                    single_x_padded = F.pad(single_x, (0, img_w_64 - img_w, 0, img_h_64 - img_h), 'reflect')
+                    
+                    # 获取分解网络的输出
+                    with torch.no_grad():
+                        # 通过模型的forward方法获取分解输出
+                        model_output = self.model(single_x_padded.to(self.device))
+                        
+                        # 如果是训练模式，获取分解结果
+                        if 'low_R' in model_output and 'low_L' in model_output:
+                            low_R = model_output['low_R'][:, :, :img_h, :img_w]
+                            low_L = model_output['low_L'][:, :, :img_h, :img_w]
+                            
+                            # 保存反射图和照明图
+                            utils.logging.save_image(low_R, 
+                                                   os.path.join(decom_folder, 'reflectance', '{}_R.png'.format(sample_name)))
+                            utils.logging.save_image(low_L, 
+                                                   os.path.join(decom_folder, 'illumination', '{}_L.png'.format(sample_name)))
+                            
+                            # 保存原始输入图像（前3个通道是低光照图像）
+                            low_img = single_x[:, :3, :, :]  # 前3个通道是低光照图像
+                            utils.logging.save_image(low_img, 
+                                                   os.path.join(decom_folder, 'input', '{}_input.png'.format(sample_name)))
+                            
+                            sample_count += 1

@@ -29,7 +29,8 @@ def parse_args_and_config():
                         help='Do not load any pretrained weights')
     args = parser.parse_args()
 
-    with open(os.path.join("configs", args.config), "r") as f:
+    config_path = args.config if args.config.startswith("configs") else os.path.join("configs", args.config)
+    with open(config_path, "r", encoding='utf-8') as f:
         config = yaml.safe_load(f)
     new_config = dict2namespace(config)
 

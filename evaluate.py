@@ -25,7 +25,7 @@ def parse_args_and_config():
     args = parser.parse_args()
 
     config_path = args.config if args.config.startswith("configs") else os.path.join("configs", args.config)
-    with open(config_path, "r") as f:
+    with open(config_path, "r", encoding='utf-8') as f:
         config = yaml.safe_load(f)
     new_config = dict2namespace(config)
 
