@@ -196,6 +196,10 @@ class Net(nn.Module):
         # 初始化扩散UNet
         self.Unet = DiffusionUNet(self.config)
 
+        # 初始化损失函数
+        self.l2_loss = nn.MSELoss()
+        self.l1_loss = nn.L1Loss()
+
         # 加载预训练模型
         if load_pretrain and not self.args.no_pretrain:
             self.load_pretrain()
@@ -240,11 +244,58 @@ class Net(nn.Module):
         if self.training:
             # 分解阶段
             output = self.decom(inputs, pred_fea=None)
-            low_R, low_L, low_fea, high_L = output["low_R"], output["low_L"], \
-                output["low_fea"], output["high_L"]
+            
+            # 添加调试信息，检查分解网络输出
+            # print(f"Decomposition output keys: {list(output.keys())}")
+            # for key, value in output.items():
+            #     if isinstance(value, torch.Tensor):
+            #         print(f"  {key}: shape={value.shape}, range=[{value.min().item():.4f}, {value.max().item():.4f}]")
+            
+            low_R, low_L, low_fea, high_R, high_L, high_fea = output["low_R"], output["low_L"], \
+                output["low_fea"], output["high_R"], output["high_L"], output["high_fea"]
+            
+            # 调试：打印反射图的范围
+            # print(f"Low R range: [{low_R.min().item():.6f}, {low_R.max().item():.6f}]")
+            # print(f"High R range: [{high_R.min().item():.6f}, {high_R.max().item():.6f}]")
+            
+            # 阶段1: 训练 Encoder + CTDN + Decoder（有监督）
+            # 内容损失（Content Loss）：保证 Encoder 和 Decoder 能重构输入图像
+            # L_con = ||I - D(E(I))||^2
+            low_recon = self.decom(inputs[:, :3, ...], pred_fea=low_fea)
+            high_recon = self.decom(inputs[:, 3:, ...], pred_fea=high_fea)
+            
+            # 分解损失（Decomposition Loss）
+            # L_dec = L_rec + λ2 * L_ref + λ3 * L_ill
+            
+            # 重构损失（Reconstruction Loss）：保证 R 和 L 能重构原始潜在特征 F
+            # L_rec = ||F - R * L||_1
+            low_rec_loss = self.l1_loss(low_fea, low_R * low_L)
+            high_rec_loss = self.l1_loss(high_fea, high_R * high_L)
+            rec_loss = low_rec_loss + high_rec_loss
+            
+            # 反射一致性损失（Reflectance Consistency Loss）：保证不同低光图像的反射图应一致
+            # L_ref = ||R1 - R2||_1
+            ref_loss = self.l1_loss(low_R, high_R)
+            
+            # 调试：打印Ref损失和反射图统计信息
+            if torch.isnan(ref_loss).any() or ref_loss.item() == 0:
+                print(f"DEBUG Ref loss: {ref_loss.item():.10f}")
+                print(f"  Low R  - Min: {low_R.min().item():.6f}, Max: {low_R.max().item():.6f}, Mean: {low_R.mean().item():.6f}")
+                print(f"  High R - Min: {high_R.min().item():.6f}, Max: {high_R.max().item():.6f}, Mean: {high_R.mean().item():.6f}")
+                print(f"  Diff   - Min: {(low_R - high_R).min().item():.6f}, Max: {(low_R - high_R).max().item():.6f}, Mean: {(low_R - high_R).mean().item():.6f}")
+            
+            # 照度平滑损失（Illumination Smoothing Loss）：照度图在反射图边缘处平滑
+            # L_ill = ||∇L * exp(-λg * R)||^2
+            lambda_g = 10  # 控制边缘感知平滑强度
+            low_ill_loss = self.illumination_smoothness_loss(low_L, low_R, lambda_g)
+            high_ill_loss = self.illumination_smoothness_loss(high_L, high_R, lambda_g)
+            ill_loss = low_ill_loss + high_ill_loss
+            
+            # 阶段2: 训练扩散模型（无监督）
             low_condition_norm = utils.data_transform(low_fea)
-
-            # 扩散训练准备
+            
+            # 扩散损失（Diffusion Loss）：标准扩散模型损失
+            # L_diff = ||ϵ - ϵ_θ(x_t, ẋ, t)||^2
             t = torch.randint(low=0, high=self.num_timesteps, size=(low_condition_norm.shape[0] // 2 + 1,)).to(
                 self.device)
             t = torch.cat([t, self.num_timesteps - t - 1], dim=0)[:low_condition_norm.shape[0]].to(inputs.device)
@@ -252,38 +303,93 @@ class Net(nn.Module):
 
             e = torch.randn_like(low_condition_norm)
 
+            # 目标：x₀ = R_low ⊙ L_high
             high_input_norm = utils.data_transform(low_R * high_L)
 
             x = high_input_norm * a.sqrt() + e * (1.0 - a).sqrt()
             noise_output = self.Unet(torch.cat([low_condition_norm, x], dim=1), t.float())
 
+            # 自约束一致性损失（Self-Constrained Consistency Loss）
+            # L_scc = ||F~_low - F^_low||_1
+            # F~_low = R_low ⊙ L_low^γ 是伪标签（Gamma 校正后的低光特征）
+            gamma = 0.2
+            pseudo_label = low_R * torch.pow(low_L, gamma)
+            
             # 采样预测特征
             pred_fea = self.sample_training(low_condition_norm, b)
             pred_fea = utils.inverse_data_transform(pred_fea)
-            reference_fea = low_R * torch.pow(low_L, 0.2)
-
+            
             data_dict["noise_output"] = noise_output
             data_dict["e"] = e
-
             data_dict["pred_fea"] = pred_fea
-            data_dict["reference_fea"] = reference_fea
-
+            data_dict["pseudo_label"] = pseudo_label
+            
             # 添加边缘特征用于边缘保持损失
             data_dict["low_R"] = low_R
             data_dict["low_L"] = low_L
+            
+            # 添加阶段1的损失项
+            data_dict["low_recon"] = low_recon["pred_img"]  # 注意这里取pred_img
+            data_dict["high_recon"] = high_recon["pred_img"]  # 注意这里取pred_img
+            data_dict["rec_loss"] = rec_loss
+            data_dict["ref_loss"] = ref_loss
+            data_dict["ill_loss"] = ill_loss
 
         else:
             # 推理阶段
             output = self.decom(inputs, pred_fea=None)
-            low_fea = output["low_fea"]
+            
+            # 添加调试信息，检查推理阶段分解网络输出
+            # print(f"Inference decomposition output keys: {list(output.keys())}")
+            # for key, value in output.items():
+            #     if isinstance(value, torch.Tensor):
+            #         print(f"  {key}: shape={value.shape}, range=[{value.min().item():.4f}, {value.max().item():.4f}]")
+            
+            low_R, low_L, low_fea = output["low_R"], output["low_L"], output["low_fea"]
+            # 用分解出的特征进行重建
+            low_recon = self.decom(inputs[:, :3, ...], pred_fea=low_fea)
+            
             low_condition_norm = utils.data_transform(low_fea)
 
             pred_fea = self.sample_training(low_condition_norm, b)
             pred_fea = utils.inverse_data_transform(pred_fea)
-            pred_x = self.decom(inputs, pred_fea=pred_fea)["pred_img"]
+            # 修复：添加最终的输出计算
+            pred_x = low_R * torch.pow(low_L, 0.2) + pred_fea
             data_dict["pred_x"] = pred_x
+            # 确保在验证阶段也能获取到反射图和照明图
+            data_dict["low_R"] = low_R
+            data_dict["low_L"] = low_L
+            # 添加重建图像
+            data_dict["low_recon"] = low_recon["pred_img"]
 
         return data_dict
+
+    def illumination_smoothness_loss(self, L, R, lambda_g):
+        """
+        照度平滑损失（Illumination Smoothing Loss）
+        L_ill = ||∇L * exp(-λg * ∇R)||^2
+        """
+        # 计算照度图的梯度
+        gradient_L_x = L[:, :, :, :-1] - L[:, :, :, 1:]
+        gradient_L_y = L[:, :, :-1, :] - L[:, :, 1:, :]
+        
+        # 计算反射图的梯度
+        gradient_R_x = R[:, :, :, :-1] - R[:, :, :, 1:]
+        gradient_R_y = R[:, :, :-1, :] - R[:, :, 1:, :]
+        
+        # 计算权重
+        weight_x = torch.exp(-lambda_g * torch.abs(gradient_R_x))
+        weight_y = torch.exp(-lambda_g * torch.abs(gradient_R_y))
+        
+        # 加权平滑损失
+        weighted_gradient_L_x = gradient_L_x * weight_x
+        weighted_gradient_L_y = gradient_L_y * weight_y  # 修复拼写错误
+        
+        # 使用L2损失计算
+        loss_x = torch.mean(torch.square(weighted_gradient_L_x))
+        loss_y = torch.mean(torch.square(weighted_gradient_L_y))
+        
+        return loss_x + loss_y
 
 
 class DenoisingDiffusion(object):
@@ -310,6 +416,30 @@ class DenoisingDiffusion(object):
         
         self.optimizer = utils.optimize.get_optimizer(self.config, self.model.parameters())
         self.start_epoch, self.step = 0, 0
+
+    def _print_trainable_params(self):
+        """
+        打印模型中可训练参数的情况
+        """
+        total_params = 0
+        trainable_params = 0
+        decom_params = 0
+        unet_params = 0
+        
+        for name, param in self.model.named_parameters():
+            total_params += param.numel()
+            if param.requires_grad:
+                trainable_params += param.numel()
+                if "decom" in name:
+                    decom_params += param.numel()
+                elif "Unet" in name:
+                    unet_params += param.numel()
+        
+        print(f"  Total parameters: {total_params:,}")
+        print(f"  Trainable parameters: {trainable_params:,}")
+        print(f"  Decom network trainable parameters: {decom_params:,}")
+        print(f"  UNet trainable parameters: {unet_params:,}")
+        print(f"  Frozen parameters: {total_params - trainable_params:,}")
 
     def load_ddm_ckpt(self, load_path, ema=False):
         try:
@@ -346,24 +476,12 @@ class DenoisingDiffusion(object):
                 eta_min=1e-6
             )
 
-        # 混合训练策略：
-        # 1. 初始阶段：不冻结分解网络，让其与扩散模型一起训练
-        # 2. 中期阶段：冻结分解网络，只训练扩散模型
-        # 3. 后期阶段：解冻分解网络，进行联合微调
+        # 定义训练阶段的分界点
+        freeze_decom_epoch = getattr(self.config.training, 'freeze_decom_epoch', 30)
+        unfreeze_decom_epoch = getattr(self.config.training, 'unfreeze_decom_epoch', 70)
         
-        freeze_decom_epoch = self.config.training.freeze_decom_epoch if hasattr(self.config.training, 'freeze_decom_epoch') else 30
-        unfreeze_decom_epoch = self.config.training.unfreeze_decom_epoch if hasattr(self.config.training, 'unfreeze_decom_epoch') else 70
-        
-        print(f"=> initial training with decom network (will freeze at epoch {freeze_decom_epoch}, unfreeze at epoch {unfreeze_decom_epoch})")
-            
-        for name, param in self.model.named_parameters():
-            if "decom" in name:
-                param.requires_grad = True  # 初始阶段不冻结
-            else:
-                param.requires_grad = True
-
-        # 打印初始模型参数统计
-        print("Initial model parameter statistics:")
+        print(f"Starting training at epoch {self.start_epoch} with step {self.step}")
+        print(f"Training phases: Stage1(0-{freeze_decom_epoch-1}), Stage2({freeze_decom_epoch}-{unfreeze_decom_epoch-1}), Stage3({unfreeze_decom_epoch}-end)")
         self._print_trainable_params()
 
         # 用于ETA计算的变量
@@ -372,229 +490,311 @@ class DenoisingDiffusion(object):
         total_epochs = self.config.training.n_epochs
         
         for epoch in range(self.start_epoch, self.config.training.n_epochs):
-            print(f'epoch: {epoch}')
-            
-            # 检查是否需要冻结分解网络
-            if epoch == freeze_decom_epoch:
-                print("=> freezing stage1 decom network for stable diffusion training")
-                for name, param in self.model.named_parameters():
-                    if "decom" in name:
-                        param.requires_grad = False
-                # 打印参数更新状态
-                self._print_trainable_params()
-            
-            # 检查是否需要解冻分解网络进行联合微调
-            if epoch == unfreeze_decom_epoch:
-                print("=> unfreezing stage1 decom network for joint fine-tuning")
-                for name, param in self.model.named_parameters():
-                    if "decom" in name:
-                        param.requires_grad = True
-                # 打印参数更新状态
-                self._print_trainable_params()
-
             data_start = time.time()
             data_time = 0
             epoch_start_time = time.time()
             
+            # 根据训练阶段调整训练策略
+            freeze_decom_epoch = getattr(self.config.training, 'freeze_decom_epoch', 20)
+            unfreeze_decom_epoch = getattr(self.config.training, 'unfreeze_decom_epoch', 30)
+            
+            if epoch < freeze_decom_epoch:
+                # 阶段1: 训练 Encoder + CTDN + Decoder（有监督）
+                print(f"Stage 1: Training Encoder + CTDN + Decoder (Epoch {epoch})")
+                # 确保分解网络可训练
+                for param in self.model.module.decom.parameters():
+                    param.requires_grad = True
+                # 冻结扩散模型
+                for param in self.model.module.Unet.parameters():
+                    param.requires_grad = False
+                    
+            elif epoch < unfreeze_decom_epoch:
+                # 阶段2: 冻结分解网络，训练扩散模型（无监督）
+                print(f"Stage 2: Freezing decomposition network, training diffusion model (Epoch {epoch})")
+                # 冻结分解网络
+                for param in self.model.module.decom.parameters():
+                    param.requires_grad = False
+                # 确保扩散模型可训练
+                for param in self.model.module.Unet.parameters():
+                    param.requires_grad = True
+                    
+            else:
+                # 阶段3: 联合微调
+                print(f"Stage 3: Joint fine-tuning (Epoch {epoch})")
+                # 解冻分解网络
+                for param in self.model.module.decom.parameters():
+                    param.requires_grad = True
+                # 确保扩散模型可训练
+                for param in self.model.module.Unet.parameters():
+                    param.requires_grad = True
+
+            # 打印当前阶段的参数统计
+            self._print_trainable_params()
+
             for i, (x, y) in enumerate(train_loader):
                 x = x.flatten(start_dim=0, end_dim=1) if x.ndim == 5 else x
                 self.model.train()
                 self.step += 1
 
                 x = x.to(self.device)
-
-                output = self.model(x)
-
-                # 计算改进的损失函数
-                noise_loss, scc_loss, edge_loss, contrast_loss = self.improved_loss_function(output)
-                # 动态调整损失权重
-                loss_weights = self.compute_loss_weights(epoch, self.config.training.n_epochs)
-                loss = (loss_weights['noise'] * noise_loss + 
-                        loss_weights['scc'] * scc_loss + 
-                        loss_weights['edge'] * edge_loss + 
-                        loss_weights['contrast'] * contrast_loss)
-
                 data_time += time.time() - data_start
 
-                if self.step % 10 == 0:
+                self.optimizer.zero_grad()
+                
+                output = self.model.module(x)
+                
+                # 根据训练阶段计算不同的损失
+                # 阶段1损失：内容损失 + 分解损失
+                # 内容损失: L_con = ||I - D(E(I))||^2
+                con_loss = self.l2_loss(output["low_recon"], x[:, :3, ...]) + self.l2_loss(output["high_recon"], x[:, 3:, ...])
+                
+                # 分解损失: L_dec = L_rec + λ2 * L_ref + λ3 * L_ill
+                # 重构损失: L_rec = ||F - R * L||_1
+                rec_loss = output["rec_loss"]
+                # 反射一致性损失: L_ref = ||R1 - R2||_1
+                ref_loss = output["ref_loss"]
+                # 照度平滑损失: L_ill = ||∇L * exp(-λg * R)||^2
+                ill_loss = output["ill_loss"]
+                
+                # 阶段2和3损失：扩散损失 + 自约束一致性损失
+                # 扩散损失: L_diff = ||ϵ - ϵ_θ(x_t, ẋ, t)||^2
+                noise_loss = self.l2_loss(output["noise_output"], output["e"])
+                
+                # 自约束一致性损失: L_scc = ||F^_low - F~_low||_1
+                scc_loss = self.l1_loss(output["pred_fea"], output["pseudo_label"])
+                
+                # 根据训练阶段组合不同的损失
+                if epoch < freeze_decom_epoch:
+                    # 阶段1: 只使用分解网络相关损失
+                    # 超参数 (论文中 λ2=0.1, λ3=0.01)
+                    lambda_2 = 0.1   # 控制 L_ref 权重
+                    lambda_3 = 0.01  # 控制 L_ill 权重
+                    
+                    loss = con_loss + rec_loss + lambda_2 * ref_loss + lambda_3 * ill_loss
+                
+                elif epoch < unfreeze_decom_epoch:
+                    # 阶段2: 只使用扩散模型相关损失
+                    # 超参数 (论文中 λ1=0.01)
+                    lambda_1 = 0.01  # 控制 L_scc 权重
+                    
+                    loss = noise_loss + lambda_1 * scc_loss
+                    
+                else:
+                    # 阶段3: 联合微调，使用所有损失
+                    # 超参数
+                    lambda_1 = 0.01  # 控制 L_scc 权重
+                    lambda_2 = 0.1   # 控制 L_ref 权重
+                    lambda_3 = 0.01  # 控制 L_ill 权重
+                    
+                    loss = con_loss + rec_loss + lambda_2 * ref_loss + lambda_3 * ill_loss + noise_loss + lambda_1 * scc_loss
+                
+                loss.backward()
+                self.optimizer.step()
+                self.ema_helper.update(self.model)
+                
+                # 更新数据加载时间
+                data_start = time.time()
+                
+                # 显示进度条
+                if (i + 1) % 10 == 0:  # 每10个batch显示一次进度
                     # 计算当前epoch的ETA
                     elapsed_time = time.time() - epoch_start_time
                     batches_processed = i + 1
                     batches_remaining = total_batches - batches_processed
                     epoch_eta = (elapsed_time / batches_processed) * batches_remaining if batches_processed > 0 else 0
                     
-                    # 计算总训练ETA
-                    total_elapsed_time = time.time() - start_time
-                    epochs_processed = epoch - self.start_epoch + 1
+                    # 计算总ETA
+                    epochs_completed = epoch - self.start_epoch
                     epochs_remaining = total_epochs - epoch - 1
-                    avg_time_per_epoch = total_elapsed_time / epochs_processed
-                    total_eta = avg_time_per_epoch * epochs_remaining
+                    avg_time_per_epoch = elapsed_time / max(epochs_completed, 1)
+                    total_eta = epoch_eta + (epochs_remaining * avg_time_per_epoch)
                     
-                    # 构建损失字典
-                    losses = {
-                        'noise': noise_loss.item(),
-                        'scc': scc_loss.item(),
-                        'edge': edge_loss.item(),
-                        'contrast': contrast_loss.item()
-                    }
+                    # 准备损失字典用于进度条显示
+                    if epoch < freeze_decom_epoch:
+                        losses = {
+                            'Con': con_loss.item() if 'con_loss' in locals() else 0,
+                            'Rec': rec_loss.item() if 'rec_loss' in locals() else 0,
+                            'Ref': ref_loss.item() if 'ref_loss' in locals() else 0,
+                            'Ill': ill_loss.item() if 'ill_loss' in locals() else 0
+                        }
+                    elif epoch < unfreeze_decom_epoch:
+                        losses = {
+                            'Noise': noise_loss.item() if 'noise_loss' in locals() else 0,
+                            'SCC': scc_loss.item() if 'scc_loss' in locals() else 0
+                        }
+                    else:
+                        losses = {
+                            'Con': con_loss.item() if 'con_loss' in locals() else 0,
+                            'Rec': rec_loss.item() if 'rec_loss' in locals() else 0,
+                            'Ref': ref_loss.item() if 'ref_loss' in locals() else 0,
+                            'Ill': ill_loss.item() if 'ill_loss' in locals() else 0,
+                            'Noise': noise_loss.item() if 'noise_loss' in locals() else 0,
+                            'SCC': scc_loss.item() if 'scc_loss' in locals() else 0
+                        }
                     
-                    # 打印带进度条的信息
-                    print_progress_bar(epoch, i+1, total_batches, losses, data_time / (i + 1), epoch_eta, total_eta)
+                    # 在同一行上更新进度条
+                    progress = batches_processed / total_batches
+                    bar_length = 30
+                    filled_length = int(bar_length * progress)
+                    bar = '█' * filled_length + '-' * (bar_length - filled_length)
+                    
+                    # 格式化损失
+                    loss_str = ' '.join([f"{name}:{value:.5f}" for name, value in losses.items()])
+                    
+                    # 格式化ETA
+                    def format_time(seconds):
+                        if seconds < 0:
+                            return "N/A"
+                        if seconds < 60:
+                            return f"{seconds:.1f}s"
+                        elif seconds < 3600:
+                            minutes = seconds / 60
+                            return f"{minutes:.1f}m"
+                        else:
+                            hours = seconds / 3600
+                            return f"{hours:.1f}h"
+                    
+                    epoch_eta_str = format_time(epoch_eta)
+                    total_eta_str = format_time(total_eta)
+                    
+                    # 打印信息在同一行上更新
+                    print(f"\rEpoch {epoch} [{bar}] {batches_processed}/{total_batches} "
+                          f"{loss_str} "
+                          f"time:{data_time:.3f}s "
+                          f"epoch_eta:{epoch_eta_str} "
+                          f"total_eta:{total_eta_str}", end='', flush=True)
 
-                self.optimizer.zero_grad()
-                loss.backward()
-                self.optimizer.step()
-                self.ema_helper.update(self.model)
-                data_start = time.time()
+                data_time = 0  # 重置数据加载时间
 
                 if self.step % self.config.training.validation_freq == 0 and self.step != 0:
-                    self.model.eval()
-                    self.sample_validation_patches(val_loader, self.step)
-                    # 添加分解网络输出的保存
-                    self.sample_decom_output(train_loader, self.step, max_samples=50)
+                    self.validate(val_loader, epoch, self.step)
 
-                    utils.logging.save_checkpoint({'step': self.step,
-                                                   'epoch': epoch + 1,
-                                                   'state_dict': self.model.state_dict(),
-                                                   'optimizer': self.optimizer.state_dict(),
-                                                   'ema_helper': self.ema_helper.state_dict(),
-                                                   'params': self.args,
-                                                   'config': self.config},
-                                                  filename=os.path.join(self.config.data.ckpt_dir, 'model_latest'))
-            
-            # 更新学习率
+                # 根据训练阶段保存检查点到不同的目录
+                if self.step % self.config.training.save_freq == 0 and self.step != 0:
+                    # 确定当前训练阶段
+                    if epoch < freeze_decom_epoch:
+                        # 阶段1: 保存到stage1目录
+                        stage_ckpt_dir = self.config.data.ckpt_dir.replace("stage2", "stage1")
+                    elif epoch < unfreeze_decom_epoch:
+                        # 阶段2: 保存到stage2目录
+                        stage_ckpt_dir = self.config.data.ckpt_dir
+                    else:
+                        # 阶段3: 同时保存到stage1和stage2目录（联合微调）
+                        # 保存到stage1目录
+                        stage1_ckpt_dir = self.config.data.ckpt_dir.replace("stage2", "stage1")
+                        self.save_checkpoint(epoch, self.step, ckpt_dir=stage1_ckpt_dir, prefix="joint_")
+                        # 保存到stage2目录
+                        stage_ckpt_dir = self.config.data.ckpt_dir
+                    
+                    self.save_checkpoint(epoch, self.step, ckpt_dir=stage_ckpt_dir)
+
             if hasattr(self, 'scheduler'):
                 self.scheduler.step()
-                print(f"Learning rate: {self.scheduler.get_last_lr()[0]:.6f}")
-            
             # 每个epoch结束后换行
             if total_batches > 0:
                 print()  # 换行
 
-    def _print_trainable_params(self):
-        """
-        打印模型中可训练参数的情况
-        """
-        total_params = 0
-        trainable_params = 0
-        decom_params = 0
-        unet_params = 0
-        
-        for name, param in self.model.named_parameters():
-            total_params += param.numel()
-            if param.requires_grad:
-                trainable_params += param.numel()
-                if "decom" in name:
-                    decom_params += param.numel()
-                elif "Unet" in name:
-                    unet_params += param.numel()
-        
-        print(f"  Total parameters: {total_params:,}")
-        print(f"  Trainable parameters: {trainable_params:,}")
-        print(f"  Decom network trainable parameters: {decom_params:,}")
-        print(f"  UNet trainable parameters: {unet_params:,}")
-        print(f"  Frozen parameters: {total_params - trainable_params:,}")
-
-    def improved_loss_function(self, output):
-        """
-        改进的损失函数，包含多个损失项以提升夜间车道线增强效果
-        """
-        pred_fea, reference_fea = output["pred_fea"], output["reference_fea"]
-        noise_output, e = output["noise_output"], output["e"]
-        low_R, low_L = output["low_R"], output["low_L"]
-        
-        # 原始损失项
-        noise_loss = self.l2_loss(noise_output, e)
-        scc_loss = self.l1_loss(pred_fea, reference_fea)  # 移除了0.001的系数
-        
-        # 新增边缘保持损失
-        edge_loss = self.gradient_loss(pred_fea, reference_fea)
-        
-        # 新增对比度增强损失
-        contrast_loss = self.contrast_loss(pred_fea, low_L)
-        
-        return noise_loss, scc_loss, edge_loss, contrast_loss
-
-    def compute_loss_weights(self, epoch, total_epochs):
-        """
-        动态计算损失权重
-        """
-        # 随着训练进行，逐渐增加SCC和边缘损失的权重
-        progress = epoch / total_epochs
-        
-        weights = {
-            'noise': 1.0,  # 噪声损失权重保持不变
-            'scc': 0.001 * (1 + progress),  # SCC损失权重逐渐增加
-            'edge': 0.1 * progress,  # 边缘损失权重逐渐增加
-            'contrast': 0.05 * progress  # 对比度损失权重逐渐增加
-        }
-        
-        return weights
-
-    def sample_validation_patches(self, val_loader, step):
-        image_folder = os.path.join(self.args.image_folder,
-                                    self.config.data.type + str(self.config.data.patch_size))
+    def validate(self, val_loader, epoch=None, step=None):
         self.model.eval()
-
+        val_loss = 0
+        save_dir = self.args.image_folder if self.args.image_folder else "results"
+        
+        # 创建主保存目录
+        if not os.path.exists(save_dir):
+            os.makedirs(save_dir)
+        
+        # 创建验证步数目录
+        step_dir = os.path.join(save_dir, f"step_{step}")
+        if not os.path.exists(step_dir):
+            os.makedirs(step_dir)
+        
+        # 创建子目录
+        reflectance_dir = os.path.join(step_dir, "reflectance")
+        illumination_dir = os.path.join(step_dir, "illumination")
+        reconstructed_dir = os.path.join(step_dir, "reconstructed")
+        enhanced_dir = os.path.join(step_dir, "enhanced")
+        
+        for dir_path in [reflectance_dir, illumination_dir, reconstructed_dir, enhanced_dir]:
+            if not os.path.exists(dir_path):
+                os.makedirs(dir_path)
+        
         with torch.no_grad():
-            print('Performing validation at step: {}'.format(step))
             for i, (x, y) in enumerate(val_loader):
-                b, _, img_h, img_w = x.shape
+                x = x.flatten(start_dim=0, end_dim=1) if x.ndim == 5 else x
+                x = x.to(self.device)
 
-                img_h_64 = int(64 * np.ceil(img_h / 64.0))
-                img_w_64 = int(64 * np.ceil(img_w / 64.0))
-                x = F.pad(x, (0, img_w_64 - img_w, 0, img_h_64 - img_h), 'reflect')
-                pred_x = self.model(x.to(self.device))["pred_x"][:, :, :img_h, :img_w]
-                utils.logging.save_image(pred_x, os.path.join(image_folder, str(step), '{}'.format(y[0])))
+                output = self.model.module(x)
+                
+                # 保存分解结果（第一阶段）
+                # 确保我们正在第一阶段（epoch < freeze_decom_epoch）
+                is_stage1 = epoch is not None and epoch < self.config.training.freeze_decom_epoch
+                
+                if is_stage1:
+                    # 保存反射图和照明图
+                    if "low_R" in output and "low_L" in output:
+                        # 保存低光图像的反射图
+                        for j in range(min(4, output["low_R"].size(0))):  # 限制保存前4个样本
+                            ref_path = os.path.join(reflectance_dir, f"epoch_{epoch}_step_{step}_batch_{i}_sample_{j}.png")
+                            utils.save_image(output["low_R"][j], ref_path)
+                            
+                        # 保存低光图像的照明图
+                        for j in range(min(4, output["low_L"].size(0))):  # 限制保存前4个样本
+                            ill_path = os.path.join(illumination_dir, f"epoch_{epoch}_step_{step}_batch_{i}_sample_{j}.png")
+                            utils.save_image(output["low_L"][j], ill_path)
+                    
+                    # 保存解码器重建的图像（验证自编码器有效性）
+                    if "low_recon" in output:
+                        for j in range(min(4, output["low_recon"].size(0))):  # 限制保存前4个样本
+                            recon_path = os.path.join(reconstructed_dir, f"epoch_{epoch}_step_{step}_batch_{i}_sample_{j}.png")
+                            utils.save_image(output["low_recon"][j], recon_path)
+                            
+                    print(f"Stage 1 validation - Saved reflectance, illumination and reconstructed images for batch {i}")
+                
+                # 保存增强结果（仅在第二阶段及以后）
+                if "pred_x" in output and epoch is not None and epoch >= self.config.training.freeze_decom_epoch:
+                    pred_x = output["pred_x"]
+                    target_x = x[:, :3, ...]  # 只取低光图像作为目标（3通道）
+                    
+                    # 如果尺寸不匹配，进行调整
+                    if pred_x.shape != target_x.shape:
+                        print(f"Shape mismatch - pred: {pred_x.shape}, target: {target_x.shape}")
+                        # 取前3个通道作为目标
+                        target_x = target_x[:, :pred_x.shape[1], :, :] if pred_x.shape[1] < 3 else target_x
+                        # 调整预测结果尺寸以匹配目标
+                        if pred_x.shape[2:] != target_x.shape[2:]:
+                            pred_x = torch.nn.functional.interpolate(pred_x, size=target_x.shape[2:], mode='bilinear', align_corners=False)
+                    
+                    # 保存增强图像
+                    for j in range(min(4, pred_x.size(0))):  # 限制保存前4个样本
+                        enh_path = os.path.join(enhanced_dir, f"epoch_{epoch}_step_{step}_batch_{i}_sample_{j}.png")
+                        utils.save_image(pred_x[j], enh_path)
+                    
+                    loss = self.l2_loss(pred_x, target_x)
+                    val_loss += loss.item()
+                    
+                    print(f"Stage 2/3 validation - Saved enhanced images for batch {i}")
 
-    def sample_decom_output(self, data_loader, step, max_samples=5):
-        """
-        在训练过程中保存分解网络的输出（反射图和照明图）
-        """
-        decom_folder = os.path.join(self.args.image_folder, 
-                                   self.config.data.type + str(self.config.data.patch_size) + '_decom')
-        self.model.eval()
+        if epoch is not None and epoch >= self.config.training.freeze_decom_epoch:
+            val_loss /= len(val_loader)
+            print(f"Validation Loss: {val_loss:.6f}")
 
-        with torch.no_grad():
-            print('Saving decom outputs at step: {}'.format(step))
-            sample_count = 0
-            for i, (x, y) in enumerate(data_loader):
-                if sample_count >= max_samples:
-                    break
-                    
-                # 只处理一个批次中的部分样本
-                for j in range(min(x.shape[0], max_samples - sample_count)):
-                    if sample_count >= max_samples:
-                        break
-                        
-                    # 获取单个样本
-                    single_x = x[j:j+1]  # 保持批次维度
-                    sample_name = f"{y[j]}_step{step}_sample{sample_count}"
-                    
-                    b, _, img_h, img_w = single_x.shape
-                    img_h_64 = int(64 * np.ceil(img_h / 64.0))
-                    img_w_64 = int(64 * np.ceil(img_w / 64.0))
-                    single_x_padded = F.pad(single_x, (0, img_w_64 - img_w, 0, img_h_64 - img_h), 'reflect')
-                    
-                    # 获取分解网络的输出
-                    with torch.no_grad():
-                        # 通过模型的forward方法获取分解输出
-                        model_output = self.model(single_x_padded.to(self.device))
-                        
-                        # 如果是训练模式，获取分解结果
-                        if 'low_R' in model_output and 'low_L' in model_output:
-                            low_R = model_output['low_R'][:, :, :img_h, :img_w]
-                            low_L = model_output['low_L'][:, :, :img_h, :img_w]
-                            
-                            # 保存反射图和照明图
-                            utils.logging.save_image(low_R, 
-                                                   os.path.join(decom_folder, 'reflectance', '{}_R.png'.format(sample_name)))
-                            utils.logging.save_image(low_L, 
-                                                   os.path.join(decom_folder, 'illumination', '{}_L.png'.format(sample_name)))
-                            
-                            # 保存原始输入图像（前3个通道是低光照图像）
-                            low_img = single_x[:, :3, :, :]  # 前3个通道是低光照图像
-                            utils.logging.save_image(low_img, 
-                                                   os.path.join(decom_folder, 'input', '{}_input.png'.format(sample_name)))
-                            
-                            sample_count += 1
+    def save_checkpoint(self, epoch, step, ckpt_dir=None, prefix=""):
+        checkpoint = {
+            'epoch': epoch,
+            'step': step,
+            'state_dict': self.model.state_dict(),
+            'optimizer': self.optimizer.state_dict(),
+        }
+        if hasattr(self, 'scheduler'):
+            checkpoint['scheduler'] = self.scheduler.state_dict()
+
+        # 使用传入的目录或配置中的目录
+        save_dir = ckpt_dir if ckpt_dir else self.config.data.ckpt_dir
+        
+        # 确保检查点目录存在
+        if not os.path.exists(save_dir):
+            os.makedirs(save_dir)
+            
+        save_path = os.path.join(save_dir, f"{prefix}model_{epoch}_{step}.pth")
+        torch.save(checkpoint, save_path)
+        print(f"Checkpoint saved to {save_path}")

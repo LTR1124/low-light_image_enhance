@@ -294,7 +294,7 @@ class Retinex_decom(nn.Module):
 
     def forward(self, x):
         init_illumination = torch.max(x, dim=1, keepdim=True)[0]
-        init_reflectance = x / init_illumination
+        init_reflectance = x / (init_illumination + 1e-6)  # 添加一个小值防止除零
 
         Reflectance, Illumination = (self.blocks0(self.conv0(init_reflectance)),
                                      self.blocks1(self.conv1(init_illumination)))
@@ -313,13 +313,121 @@ class Retinex_decom(nn.Module):
         return R, L
 
 
+class ImprovedRetinex_decom(nn.Module):
+    def __init__(self, channels):
+        super(ImprovedRetinex_decom, self).__init__()
+        
+        # 保持与原始Retinex_decom相同的结构和输入输出
+        self.conv0 = nn.Conv2d(3, channels, kernel_size=(3, 3), stride=(1, 1), padding=1)
+        self.blocks0 = nn.Sequential(Res_block(channels, channels),
+                                     Res_block(channels, channels))
+
+        self.conv1 = nn.Conv2d(1, channels, kernel_size=(3, 3), stride=(1, 1), padding=1)
+        self.blocks1 = nn.Sequential(Res_block(channels, channels),
+                                     Res_block(channels, channels))
+
+        # 使用原始的注意力机制
+        self.cross_attention = Cross_Attention(dim=channels, num_heads=8)
+        self.self_attention = Self_Attention(dim=channels, num_heads=8, bias=True)
+
+        # 添加光照感知增强模块的部分功能，但保持分解纯净度
+        self.feature_extractor = nn.Sequential(
+            nn.Conv2d(channels, channels // 2, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels // 2, channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True)
+        )
+        
+        # 多尺度光照估计
+        self.illumination_est = nn.ModuleList([
+            nn.Conv2d(channels, channels // 2, kernel_size=3, padding=1),
+            nn.Conv2d(channels, channels // 2, kernel_size=5, padding=2),
+            nn.Conv2d(channels, channels // 2, kernel_size=7, padding=3)
+        ])
+        
+        # 自适应融合
+        self.fusion_weights = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(channels // 2 * 3, channels // 4, kernel_size=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels // 4, 3, kernel_size=1),
+            nn.Softmax(dim=1)
+        )
+        
+        # 噪声感知模块
+        self.noise_estimator = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Conv2d(channels, channels // 4, kernel_size=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels // 4, 1, kernel_size=1),
+            nn.Sigmoid()
+        )
+
+        # 保持与原始模块相同的输出层
+        self.conv0_1 = nn.Sequential(Res_block(channels, channels),
+                                     nn.Conv2d(channels, 3, kernel_size=(3, 3), stride=(1, 1), padding=1))
+        # 添加一个适配层，将融合后的光照特征转换为与原始模块相同的通道数
+        self.illumination_adapter = nn.Sequential(
+            Res_block(channels // 2, channels),
+            nn.Conv2d(channels, channels, kernel_size=1, stride=1, padding=0)
+        )
+        self.conv1_1 = nn.Sequential(Res_block(channels, channels),
+                                     nn.Conv2d(channels, 1, kernel_size=(3, 3), stride=(1, 1), padding=1))
+
+    def forward(self, x):
+        init_illumination = torch.max(x, dim=1, keepdim=True)[0]
+        # 添加一个小值防止除零
+        init_reflectance = x / (init_illumination + 1e-6)
+
+        Reflectance_feat = self.blocks0(self.conv0(init_reflectance))
+        Illumination_feat = self.blocks1(self.conv1(init_illumination))
+
+        # 应用注意力机制
+        Reflectance_attended = self.cross_attention(Illumination_feat, Reflectance_feat)
+        Illumination_content = self.self_attention(Illumination_feat)
+        
+        # 应用改进的光照估计
+        features = self.feature_extractor(Illumination_feat)
+        
+        # 多尺度光照估计
+        illuminations = []
+        for conv in self.illumination_est:
+            illumination = conv(features)
+            illuminations.append(illumination)
+        
+        # 自适应融合权重
+        illumination_concat = torch.cat(illuminations, dim=1)
+        weights = self.fusion_weights(illumination_concat)
+        
+        # 加权融合光照估计
+        fused_illumination = sum(w * ill for w, ill in zip(torch.chunk(weights, 3, dim=1), illuminations))
+        
+        # 使用适配层将融合后的特征转换为正确的通道数
+        adapted_illumination = self.illumination_adapter(fused_illumination)
+        
+        # 噪声水平估计
+        noise_level = self.noise_estimator(features)
+        
+        # 结合注意力和光照增强的结果，保持与原始模块相同的输出
+        Reflectance_final = self.conv0_1(Reflectance_attended + Illumination_content)
+        Illumination_final = self.conv1_1(adapted_illumination)
+
+        R = torch.sigmoid(Reflectance_final)
+        L = torch.sigmoid(Illumination_final)
+        # 保持与原始模块一致的输出格式
+        L = torch.cat([L for i in range(3)], dim=1)
+        
+        # 只返回反射图和照明图，与原始模块保持一致
+        return R, L
+
+
 class CTDN(nn.Module):
     def __init__(self, channels=64):
         super(CTDN, self).__init__()
 
         self.ReconNet = ReconNet(channels)
-        # 使用新的IlluminationAwareRetinexEnhancement模块替换原有的Retinex_decom
-        self.retinex = IlluminationAwareRetinexEnhancement(channels)
+        # 使用改进的Retinex_decom模块
+        self.retinex = ImprovedRetinex_decom(channels)
         # 保存通道数以供后续使用
         self.channels = channels
 
@@ -329,9 +437,9 @@ class CTDN(nn.Module):
         if pred_fea is None:
             low_fea_down8, high_fea_down8 = self.ReconNet(images, pred_fea=None)
 
-            # 使用新的retinex模块处理特征
-            low_enhanced, low_R, low_L = self.retinex(low_fea_down8)
-            high_enhanced, high_R, high_L = self.retinex(high_fea_down8)
+            # 使用改进的retinex模块处理特征，保持与原接口一致
+            low_R, low_L = self.retinex(low_fea_down8)
+            high_R, high_L = self.retinex(high_fea_down8)
 
             output["low_R"] = low_R
             output["low_L"] = low_L
