@@ -184,6 +184,7 @@ output/
 predictions/
 
 # Dataset files (if stored locally)
+data/
 data/Image_restoration/LSRW_dataset/*/
 data/LOL_dataset/*/
 
