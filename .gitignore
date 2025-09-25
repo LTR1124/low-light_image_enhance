@@ -230,3 +230,13 @@ mlruns/
 Figures/*.jpg
 模块可视化/*.py
 module_LTRzzxxhh/*.py
+
+# Large dataset files
+*.zip
+*.tar.gz
+*.tar
+*.rar
+*.7z
+
+# Specific large dataset files
+data/Image_restoration/LSRW_dataset/*.zip
