@@ -221,3 +221,12 @@ config/local*.yaml
 
 # Experiment tracking
 mlruns/
+
+# Large project files
+*.pdf
+*.md
+
+# Visualization files
+Figures/*.jpg
+模块可视化/*.py
+module_LTRzzxxhh/*.py

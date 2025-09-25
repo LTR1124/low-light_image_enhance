@@ -427,7 +427,7 @@ class CTDN(nn.Module):
 
         self.ReconNet = ReconNet(channels)
         # 使用改进的Retinex_decom模块
-        self.retinex = ImprovedRetinex_decom(channels)
+        self.retinex = Retinex_decom(channels)
         # 保存通道数以供后续使用
         self.channels = channels
 
@@ -440,7 +440,6 @@ class CTDN(nn.Module):
             # 使用改进的retinex模块处理特征，保持与原接口一致
             low_R, low_L = self.retinex(low_fea_down8)
             high_R, high_L = self.retinex(high_fea_down8)
-
             output["low_R"] = low_R
             output["low_L"] = low_L
             output["low_fea"] = low_fea_down8  # 保持与原接口一致，仍然返回原始特征

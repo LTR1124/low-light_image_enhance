@@ -29,11 +29,11 @@ diffusion:
 
 training:
     batch_size: 4
-    n_epochs: 100
-    validation_freq: 2200
-    save_freq: 2200
-    freeze_decom_epoch: 40   # 在第20个epoch冻结分解网络
-    unfreeze_decom_epoch: 80 # 在第30个epoch解冻分解网络进行联合微调
+    n_epochs: 160
+    validation_freq: 4400
+    save_freq: 4400
+    freeze_decom_epoch: 100   # 在第20个epoch冻结分解网络
+    unfreeze_decom_epoch: 120 # 在第30个epoch解冻分解网络进行联合微调
 
 sampling:
     batch_size: 1
